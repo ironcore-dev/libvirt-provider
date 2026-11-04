@@ -5,33 +5,44 @@ package networkinterfaceplugin
 
 import (
 	"context"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"fmt"
+	"maps"
+	"net/netip"
+	"slices"
+	"strings"
 
-	networkingv1alpha1 "github.com/ironcore-dev/ironcore/api/networking/v1alpha1"
-	utilcertificate "github.com/ironcore-dev/ironcore/utils/certificate"
 	"github.com/ironcore-dev/ironcore/utils/client/config"
-	"github.com/ironcore-dev/libvirt-provider/internal/plugins/networkinterface/apinet"
-	"github.com/ironcore-dev/libvirt-provider/internal/plugins/networkinterface/isolated"
 	"github.com/ironcore-dev/provider-utils/plugin"
 	"github.com/spf13/pflag"
-	certificatesv1 "k8s.io/api/certificates/v1"
 )
 
 const (
 	PluginNameAPInet   = "apinet"
 	PluginNameIsolated = "isolated"
-
-	apinetFieldOwner     = "networking.ironcore.dev/libvirt-provider"
-	apinetMachineIDLabel = "libvirt-provider.ironcore.dev/machine-id"
+	PluginNameInisix   = "inisix"
 )
+
+// Registration defines a plugin's defaults, flags, and constructor.
+// SetDefaults and AddFlags are optional; New must be set.
+type Registration struct {
+	SetDefaults func(*Options)
+	AddFlags    func(*Options, *pflag.FlagSet)
+	New         func(*Options, context.Context, Deps) (plugin.NetworkInterface, config.Controller, error)
+}
+
+// Registry contains the plugins compiled into this package. Each plugin file
+// registers itself during init; the registry must not be modified afterwards.
+var Registry = map[string]Registration{}
 
 // Options select and configure the network interface plugin.
 type Options struct {
 	PluginName string
 
-	APInetNodeName   string
+	APInetNodeName string
+
+	InisixStorePath  string
+	InisixDnsServers []netip.Addr
+
 	GetConfigOptions config.GetConfigOptions
 }
 
@@ -46,15 +57,29 @@ type Deps struct {
 	EnqueueMachine func(machineID string)
 }
 
+func registeredPluginNames() []string {
+	return slices.Sorted(maps.Keys(Registry))
+}
+
 func NewDefaultOptions() *Options {
-	return &Options{PluginName: PluginNameAPInet}
+	o := &Options{PluginName: PluginNameAPInet}
+	for _, name := range registeredPluginNames() {
+		if setDefaults := Registry[name].SetDefaults; setDefaults != nil {
+			setDefaults(o)
+		}
+	}
+	return o
 }
 
 func (o *Options) AddFlags(fs *pflag.FlagSet) {
+	names := registeredPluginNames()
 	fs.StringVar(&o.PluginName, "network-interface-plugin-name", o.PluginName,
-		fmt.Sprintf("Name of the network interface plugin to use. Available: [%s %s]", PluginNameAPInet, PluginNameIsolated))
-	fs.StringVar(&o.APInetNodeName, "apinet-node-name", "", "APInet node name")
-	o.GetConfigOptions.BindFlags(fs, config.WithNamePrefix("apinet-"))
+		fmt.Sprintf("Name of the network interface plugin to use. Available: [%s]", strings.Join(names, " ")))
+	for _, name := range names {
+		if addFlags := Registry[name].AddFlags; addFlags != nil {
+			addFlags(o, fs)
+		}
+	}
 }
 
 // New creates the selected network interface plugin. The returned config
@@ -62,51 +87,9 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 // the caller. Plugins that need a background process additionally implement
 // the start interface the caller checks for.
 func (o *Options) New(ctx context.Context, deps Deps) (plugin.NetworkInterface, config.Controller, error) {
-	switch o.PluginName {
-	case PluginNameAPInet:
-		return o.newAPInet(ctx, deps)
-	case PluginNameIsolated:
-		return isolated.New(), nil, nil
-	default:
+	registration, ok := Registry[o.PluginName]
+	if !ok {
 		return nil, nil, fmt.Errorf("unknown network interface plugin %q", o.PluginName)
 	}
-}
-
-func (o *Options) newAPInet(ctx context.Context, deps Deps) (plugin.NetworkInterface, config.Controller, error) {
-	if o.APInetNodeName == "" {
-		return nil, nil, fmt.Errorf("must specify apinet-node-name")
-	}
-
-	getter, err := config.NewGetter(config.GetterOptions{
-		Name:       "libvirt-provider-apinet-plugin",
-		SignerName: certificatesv1.KubeAPIServerClientSignerName,
-		Template: &x509.CertificateRequest{
-			Subject: pkix.Name{
-				CommonName:   networkingv1alpha1.NetworkPluginUserNamePrefix + o.APInetNodeName,
-				Organization: []string{networkingv1alpha1.NetworkPluginsGroup},
-			},
-		},
-		GetUsages: utilcertificate.DefaultKubeAPIServerClientGetUsages,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("error creating getter: %w", err)
-	}
-
-	cfg, configCtrl, err := getter.GetConfig(ctx, &o.GetConfigOptions)
-	if err != nil {
-		return nil, nil, fmt.Errorf("error getting apinet config: %w", err)
-	}
-
-	p, err := apinet.New(apinet.Options{
-		NodeName:       o.APInetNodeName,
-		RestConfig:     cfg,
-		FieldOwner:     apinetFieldOwner,
-		MachineIDLabel: apinetMachineIDLabel,
-		MachineExists:  deps.MachineExists,
-		EnqueueMachine: deps.EnqueueMachine,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("error creating apinet plugin: %w", err)
-	}
-	return p, configCtrl, nil
+	return registration.New(o, ctx, deps)
 }
