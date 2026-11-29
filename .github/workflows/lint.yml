@@ -8,8 +8,8 @@ jobs:
     name: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
       - run: sudo apt update  && sudo apt install -y libcephfs-dev librbd-dev librados-dev
