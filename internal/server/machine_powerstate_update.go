@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"time"
 
 	iri "github.com/ironcore-dev/ironcore/iri/apis/machine/v1alpha1"
 	"github.com/ironcore-dev/libvirt-provider/api"
@@ -17,6 +18,10 @@ func (s *Server) updatePowerState(ctx context.Context, machine *api.Machine, iri
 		return fmt.Errorf("failed to get power state: %w", err)
 	}
 
+	// A changed power request starts a fresh graceful shutdown deadline; a repeated Off keeps the running one.
+	if machine.Spec.Power != power {
+		machine.Spec.ShutdownAt = time.Time{}
+	}
 	machine.Spec.Power = power
 
 	if _, err = s.machineStore.Update(ctx, machine); err != nil {

@@ -280,7 +280,7 @@ func (r *MachineReconciler) startGarbageCollector(ctx context.Context, log logr.
 }
 
 func (r *MachineReconciler) processMachineDeletion(ctx context.Context, log logr.Logger, machine *api.Machine) error {
-	isDeleting, err := r.deleteMachine(ctx, log, machine)
+	isDeleting, err := r.stopMachine(ctx, log, machine)
 	switch {
 	case isDeleting:
 		return nil
@@ -324,7 +324,7 @@ func (r *MachineReconciler) processMachineDeletion(ctx context.Context, log logr
 	return nil
 }
 
-func (r *MachineReconciler) deleteMachine(ctx context.Context, log logr.Logger, machine *api.Machine) (bool, error) {
+func (r *MachineReconciler) stopMachine(ctx context.Context, log logr.Logger, machine *api.Machine) (bool, error) {
 	domain := libvirt.Domain{
 		UUID: libvirtutils.UUIDStringToBytes(machine.ID),
 	}
@@ -441,6 +441,17 @@ func (r *MachineReconciler) reconcileMachine(ctx context.Context, id string) err
 		return nil
 	}
 
+	if machine.Spec.Power == api.PowerStatePowerOff {
+		return r.reconcilePowerOff(ctx, log, machine)
+	}
+	if !machine.Spec.ShutdownAt.IsZero() {
+		machine.Spec.ShutdownAt = time.Time{}
+		if _, err := r.machines.Update(ctx, machine); err != nil {
+			return fmt.Errorf("failed to reset shutdown timestamp: %w", err)
+		}
+		return nil
+	}
+
 	log.V(1).Info("Making machine directories")
 	if err := providerhost.MakeMachineDirs(r.host, machine.ID); err != nil {
 		return fmt.Errorf("error making machine directories: %w", err)
@@ -478,6 +489,46 @@ func (r *MachineReconciler) reconcileMachine(ctx context.Context, id string) err
 	}
 
 	return ociutils.IgnoreImagePulling(err)
+}
+
+// reconcilePowerOff stops the domain of a machine with desired power Off and never (re)creates it.
+// Disks, network interfaces and the machine directory are retained until deletion.
+func (r *MachineReconciler) reconcilePowerOff(ctx context.Context, log logr.Logger, machine *api.Machine) error {
+	state, err := r.getPoweredOffMachineState(machine.ID)
+	if err != nil {
+		return err
+	}
+
+	if state != api.MachineStateTerminated {
+		if _, err := r.stopMachine(ctx, log, machine); err != nil {
+			return fmt.Errorf("failed to power off machine: %w", err)
+		}
+		if state, err = r.getPoweredOffMachineState(machine.ID); err != nil {
+			return err
+		}
+	}
+
+	if state != api.MachineStateTerminated {
+		r.queue.AddAfter(machine.ID, time.Second)
+	}
+
+	machine.Status.State = state
+	if _, err := r.machines.Update(ctx, machine); err != nil {
+		return fmt.Errorf("failed to update powered-off machine status: %w", err)
+	}
+	return nil
+}
+
+// getPoweredOffMachineState treats an absent (transient, destroyed) domain as terminated.
+func (r *MachineReconciler) getPoweredOffMachineState(machineID string) (api.MachineState, error) {
+	state, err := r.getMachineState(machineID)
+	if err != nil {
+		if libvirt.IsNotFound(err) {
+			return api.MachineStateTerminated, nil
+		}
+		return "", fmt.Errorf("error getting machine state: %w", err)
+	}
+	return state, nil
 }
 
 func (r *MachineReconciler) reconcileDomain(
