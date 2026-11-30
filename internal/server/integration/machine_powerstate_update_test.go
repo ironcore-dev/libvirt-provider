@@ -4,6 +4,8 @@
 package integration_test
 
 import (
+	"time"
+
 	"github.com/digitalocean/go-libvirt"
 	iri "github.com/ironcore-dev/ironcore/iri/apis/machine/v1alpha1"
 	irimeta "github.com/ironcore-dev/ironcore/iri/apis/meta/v1alpha1"
@@ -12,7 +14,6 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// TODO: This test will require update after implementation of: https://github.com/ironcore-dev/libvirt-provider/issues/106
 var _ = Describe("UpdateMachinePower", func() {
 	It("should update machine power state", func(ctx SpecContext) {
 		ignitionData := []byte("urjhikmnbdjfkknhhdddeee")
@@ -91,5 +92,51 @@ var _ = Describe("UpdateMachinePower", func() {
 		}).Should(SatisfyAll(
 			HaveField("Power", Equal(iri.Power_POWER_OFF)),
 		))
+
+		machineID := createResp.Machine.Metadata.Id
+		listMachine := func(g Gomega) *iri.Machine {
+			listResp, err := machineClient.ListMachines(ctx, &iri.ListMachinesRequest{
+				Filter: &iri.MachineFilter{Id: machineID},
+			})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(listResp.Machines).To(HaveLen(1))
+			return listResp.Machines[0]
+		}
+
+		By("ensuring the domain stops and the machine reports terminated")
+		// The diskless domain ignores ACPI, so it is force-stopped after the graceful shutdown timeout.
+		Eventually(func(g Gomega) {
+			g.Expect(listMachine(g).Status.State).To(Equal(iri.MachineState_MACHINE_TERMINATED))
+			domain, err := libvirtConn.DomainLookupByUUID(libvirtutils.UUIDStringToBytes(machineID))
+			if libvirt.IsNotFound(err) {
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			state, _, err := libvirtConn.DomainGetState(domain, 0)
+			if libvirt.IsNotFound(err) {
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(libvirt.DomainState(state)).To(Equal(libvirt.DomainShutoff))
+		}).WithTimeout(gracefulShutdownTimeout + 60*time.Second).WithPolling(time.Second).Should(Succeed())
+
+		By("powering the machine on again")
+		_, err = machineClient.UpdateMachinePower(ctx, &iri.UpdateMachinePowerRequest{
+			MachineId: machineID,
+			Power:     iri.Power_POWER_ON,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		By("ensuring the domain and machine are running again")
+		Eventually(func(g Gomega) {
+			m := listMachine(g)
+			g.Expect(m.Spec.Power).To(Equal(iri.Power_POWER_ON))
+			g.Expect(m.Status.State).To(Equal(iri.MachineState_MACHINE_RUNNING))
+			domain, err := libvirtConn.DomainLookupByUUID(libvirtutils.UUIDStringToBytes(machineID))
+			g.Expect(err).NotTo(HaveOccurred())
+			state, _, err := libvirtConn.DomainGetState(domain, 0)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(libvirt.DomainState(state)).To(Equal(libvirt.DomainRunning))
+		}).WithTimeout(60 * time.Second).Should(Succeed())
 	})
 })

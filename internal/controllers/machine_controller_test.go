@@ -4,6 +4,8 @@
 package controllers_test
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/digitalocean/go-libvirt"
 	"github.com/ironcore-dev/libvirt-provider/api"
 	libvirtutils "github.com/ironcore-dev/libvirt-provider/internal/libvirt/utils"
+	"github.com/ironcore-dev/provider-utils/storeutils/store"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	utilstrings "k8s.io/utils/strings"
@@ -240,6 +243,168 @@ var _ = Describe("MachineController", func() {
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(m.Spec.Power).To(Equal(api.PowerStatePowerOff))
 			}).Should(Succeed())
+
+			By("ensuring the domain stops and machine reports terminated")
+			Eventually(expectMachinePoweredOff(machine.ID)).WithPolling(time.Second).Should(Succeed())
+
+			By("ensuring the domain stays stopped across a controller resync")
+			Consistently(expectMachinePoweredOff(machine.ID)).WithTimeout(35 * time.Second).WithPolling(time.Second).Should(Succeed())
+
+			By("powering the same machine on again")
+			Expect(setMachinePower(machine.ID, api.PowerStatePowerOn)).To(Succeed())
+			Eventually(expectMachineRunning(machine.ID)).Should(Succeed())
+		})
+
+		It("should keep a machine created with power off stopped until powered on", func(ctx SpecContext) {
+			machine, err := createMachine(api.MachineSpec{
+				Power:       api.PowerStatePowerOff,
+				Cpu:         2,
+				MemoryBytes: 2147483648,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(cleanupMachine(machine.ID))
+
+			By("ensuring no domain is created")
+			Eventually(func(g Gomega) {
+				m, err := getMachine(machine.ID)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(m.Status.State).To(Equal(api.MachineStateTerminated))
+			}).Should(Succeed())
+			Consistently(func(g Gomega) {
+				_, err := libvirtConn.DomainLookupByUUID(libvirtutils.UUIDStringToBytes(machine.ID))
+				g.Expect(libvirt.IsNotFound(err)).To(BeTrue())
+			}).WithTimeout(35 * time.Second).WithPolling(time.Second).Should(Succeed())
+
+			By("powering the machine on")
+			Expect(setMachinePower(machine.ID, api.PowerStatePowerOn)).To(Succeed())
+			Eventually(expectMachineRunning(machine.ID)).Should(Succeed())
+		})
+
+		It("should handle repeated power off and on cycles", func(ctx SpecContext) {
+			machine, err := createMachine(api.MachineSpec{
+				Power:       api.PowerStatePowerOn,
+				Cpu:         2,
+				MemoryBytes: 2147483648,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(cleanupMachine(machine.ID))
+			Eventually(expectMachineRunning(machine.ID)).Should(Succeed())
+
+			for i := range 2 {
+				By(fmt.Sprintf("cycle %d: powering off twice", i+1))
+				Expect(setMachinePower(machine.ID, api.PowerStatePowerOff)).To(Succeed())
+				Expect(setMachinePower(machine.ID, api.PowerStatePowerOff)).To(Succeed())
+				Eventually(expectMachinePoweredOff(machine.ID)).WithPolling(time.Second).Should(Succeed())
+
+				By(fmt.Sprintf("cycle %d: powering on twice", i+1))
+				Expect(setMachinePower(machine.ID, api.PowerStatePowerOn)).To(Succeed())
+				Expect(setMachinePower(machine.ID, api.PowerStatePowerOn)).To(Succeed())
+				Eventually(expectMachineRunning(machine.ID)).Should(Succeed())
+			}
+		})
+
+		It("should retain local disks across power off and remove them on deletion", func(ctx SpecContext) {
+			machine, err := createMachine(api.MachineSpec{
+				Power:       api.PowerStatePowerOn,
+				Cpu:         2,
+				MemoryBytes: 2147483648,
+				Volumes: []*api.VolumeSpec{{
+					Name:      "disk-0",
+					Device:    "oda",
+					LocalDisk: &api.LocalDiskSpec{Size: 64 * 1024 * 1024},
+				}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(cleanupMachine(machine.ID))
+
+			diskPath := filepath.Join(
+				providerHost.MachineVolumeDir(
+					machine.ID,
+					utilstrings.EscapeQualifiedName("libvirt-provider.ironcore.dev/local-disk"),
+					"disk-0",
+				),
+				"disk.raw",
+			)
+			Eventually(expectMachineRunning(machine.ID)).Should(Succeed())
+			Expect(diskPath).To(BeAnExistingFile())
+
+			By("powering off and writing a marker to the disk")
+			Expect(setMachinePower(machine.ID, api.PowerStatePowerOff)).To(Succeed())
+			Eventually(expectMachinePoweredOff(machine.ID)).WithPolling(time.Second).Should(Succeed())
+			Expect(diskPath).To(BeAnExistingFile())
+			marker := []byte("libvirt-provider-power-off-marker")
+			disk, err := os.OpenFile(diskPath, os.O_WRONLY, 0)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = disk.WriteAt(marker, 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(disk.Close()).To(Succeed())
+
+			By("powering on and ensuring the same disk is reused")
+			Expect(setMachinePower(machine.ID, api.PowerStatePowerOn)).To(Succeed())
+			Eventually(expectMachineRunning(machine.ID)).Should(Succeed())
+			data := make([]byte, len(marker))
+			disk, err = os.Open(diskPath)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = disk.ReadAt(data, 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(disk.Close()).To(Succeed())
+			Expect(data).To(Equal(marker))
+
+			By("deleting the powered-off machine without residue")
+			Expect(setMachinePower(machine.ID, api.PowerStatePowerOff)).To(Succeed())
+			Eventually(expectMachinePoweredOff(machine.ID)).WithPolling(time.Second).Should(Succeed())
+			cleanupMachine(machine.ID)(ctx)
+			Eventually(func(g Gomega) {
+				_, err := getMachine(machine.ID)
+				g.Expect(errors.Is(err, store.ErrNotFound)).To(BeTrue())
+			}).Should(Succeed())
+			Expect(providerHost.MachineDir(machine.ID)).NotTo(BeAnExistingFile())
 		})
 	})
 })
+
+func setMachinePower(machineID string, power api.PowerState) error {
+	machine, err := getMachine(machineID)
+	if err != nil {
+		return err
+	}
+	machine.Spec.Power = power
+	_, err = updateMachine(machine)
+	return err
+}
+
+func expectMachinePoweredOff(machineID string) func(Gomega) {
+	return func(g Gomega) {
+		m, err := getMachine(machineID)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(m.Spec.Power).To(Equal(api.PowerStatePowerOff))
+		g.Expect(m.Status.State).To(Equal(api.MachineStateTerminated))
+
+		domain, err := libvirtConn.DomainLookupByUUID(libvirtutils.UUIDStringToBytes(machineID))
+		if libvirt.IsNotFound(err) {
+			return
+		}
+		g.Expect(err).NotTo(HaveOccurred())
+		state, _, err := libvirtConn.DomainGetState(domain, 0)
+		if libvirt.IsNotFound(err) {
+			return
+		}
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(libvirt.DomainState(state)).To(Equal(libvirt.DomainShutoff))
+	}
+}
+
+func expectMachineRunning(machineID string) func(Gomega) {
+	return func(g Gomega) {
+		m, err := getMachine(machineID)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(m.Spec.Power).To(Equal(api.PowerStatePowerOn))
+		g.Expect(m.Status.State).To(Equal(api.MachineStateRunning))
+
+		domain, err := libvirtConn.DomainLookupByUUID(libvirtutils.UUIDStringToBytes(machineID))
+		g.Expect(err).NotTo(HaveOccurred())
+		state, _, err := libvirtConn.DomainGetState(domain, 0)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(libvirt.DomainState(state)).To(Equal(libvirt.DomainRunning))
+	}
+}
