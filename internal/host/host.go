@@ -187,6 +187,26 @@ type MachineVolume struct {
 	ComputeVolumeName string
 }
 
+// CheckWritable probes the critical host directories by creating and removing
+// a temporary file in each of them. Directories that merely exist but are not
+// writable by the current process (e.g. created with wrong ownership during
+// host provisioning, where MkdirAll would silently succeed) are reported
+// here, so mis-provisioned hosts fail at startup instead of at the first
+// machine write.
+func CheckWritable(paths Paths) error {
+	dirs := []string{paths.MachineStoreDir(), paths.MachinesDir(), paths.ImagesDir()}
+	for _, dir := range dirs {
+		probe := filepath.Join(dir, ".write-probe")
+		if err := os.WriteFile(probe, nil, 0o600); err != nil {
+			return fmt.Errorf("directory %s is not writable (check ownership and permissions): %w", dir, err)
+		}
+		if err := os.Remove(probe); err != nil {
+			return fmt.Errorf("failed to remove write probe in directory %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
 func MakeMachineDirs(paths Paths, machineUID string) error {
 	if err := os.MkdirAll(paths.MachineDir(machineUID), os.ModePerm); err != nil {
 		return fmt.Errorf("error creating machine directory: %w", err)
