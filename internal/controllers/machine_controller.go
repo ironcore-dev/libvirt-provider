@@ -441,25 +441,35 @@ func (r *MachineReconciler) reconcileMachine(ctx context.Context, id string) err
 		return nil
 	}
 
+	machine, err = r.clearPowerOffDeadline(ctx, machine)
+	if err != nil {
+		return err
+	}
+
 	log.V(1).Info("Making machine directories")
 	if err := providerhost.MakeMachineDirs(r.host, machine.ID); err != nil {
 		return fmt.Errorf("error making machine directories: %w", err)
 	}
 	log.V(1).Info("Successfully made machine directories")
 
-	if bootImage := api.HasBootImage(machine); bootImage != nil {
-		log.V(1).Info("Boot image referenced", "image", bootImage)
+	// Stopping a domain does not require its boot image. In particular, an
+	// initially powered-off machine must reach Suspended even if its image is
+	// unavailable. Prepare images only when a domain may have to be created.
+	if machine.Spec.Power == api.PowerStatePowerOn {
+		if bootImage := api.HasBootImage(machine); bootImage != nil {
+			log.V(1).Info("Boot image referenced", "image", bootImage)
 
-		_, err := r.imageCache.Get(ctx, *bootImage)
-		if err != nil {
-			if errors.Is(err, ociutils.ErrImagePulling) {
-				log.V(1).Info("Image is pulling, reconcile later")
-				r.eventRecorder.Eventf(machine.Metadata, corev1.EventTypeNormal, "PullingImage", "PullImage", "Pulling image in progress")
-				return nil
+			_, err := r.imageCache.Get(ctx, *bootImage)
+			if err != nil {
+				if errors.Is(err, ociutils.ErrImagePulling) {
+					log.V(1).Info("Image is pulling, reconcile later")
+					r.eventRecorder.Eventf(machine.Metadata, corev1.EventTypeNormal, "PullingImage", "PullImage", "Pulling image in progress")
+					return nil
+				}
+				return err
 			}
-			return err
+			log.V(2).Info("Image is present")
 		}
-		log.V(2).Info("Image is present")
 	}
 
 	log.V(1).Info("Reconciling domain")
@@ -486,25 +496,33 @@ func (r *MachineReconciler) reconcileDomain(
 	machine *api.Machine,
 ) (api.MachineState, []api.VolumeStatus, error) {
 	log.V(1).Info("Looking up domain")
-	if _, err := r.host.Libvirt().DomainLookupByUUID(libvirtutils.UUIDStringToBytes(machine.ID)); err != nil {
+	domain := machineDomain(machine.ID)
+	if _, err := r.host.Libvirt().DomainLookupByUUID(domain.UUID); err != nil {
 		if !libvirt.IsNotFound(err) {
 			return "", nil, fmt.Errorf("error getting domain %s: %w", machine.ID, err)
 		}
 
-		log.V(1).Info("Creating new domain")
-		volumeStates, err := r.createDomain(ctx, log, machine)
-		if err != nil {
-			return "", volumeStates, err
-		}
-
-		log.V(1).Info("Created domain")
-		return api.MachineStatePending, volumeStates, nil
+		return r.reconcileAbsentDomain(ctx, log, machine)
 	}
 
-	log.V(1).Info("Updating existing domain")
+	log.V(1).Info("Reconciling existing domain")
 	state, err := r.getMachineState(machine.ID)
 	if err != nil {
+		if libvirt.IsNotFound(err) {
+			// Transient domains can disappear between lookup and state retrieval.
+			// Reconcile that expected race exactly like an initially absent domain.
+			return r.reconcileAbsentDomain(ctx, log, machine)
+		}
 		return "", nil, fmt.Errorf("error getting machine state: %w", err)
+	}
+
+	if machine.Spec.Power == api.PowerStatePowerOff {
+		if state == api.MachineStateTerminated {
+			return api.MachineStateSuspended, nil, nil
+		}
+
+		state, err := r.reconcilePowerOff(log, machine, domain)
+		return state, nil, err
 	}
 
 	volumeStates, err := r.updateDomain(ctx, log, machine)
