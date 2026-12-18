@@ -16,6 +16,7 @@ import (
 	iri "github.com/ironcore-dev/ironcore/iri/apis/machine/v1alpha1"
 	"github.com/ironcore-dev/ironcore/iri/common/idgen"
 	"github.com/ironcore-dev/libvirt-provider/api"
+	libvirtutils "github.com/ironcore-dev/libvirt-provider/internal/libvirt/utils"
 	"github.com/ironcore-dev/libvirt-provider/internal/mcr"
 	"github.com/ironcore-dev/libvirt-provider/internal/plugins/volume"
 	"github.com/ironcore-dev/libvirt-provider/internal/utils"
@@ -45,6 +46,7 @@ type Server struct {
 	execRequestCache requestutils.Cache[*iri.ExecRequest]
 	activeConsoles   sync.Map
 	libvirt          *libvirt.Libvirt
+	consoleLibvirt   func(ctx context.Context) (*libvirtutils.Conn, error)
 
 	enableHugepages bool
 
@@ -56,6 +58,8 @@ type Options struct {
 	BaseURL string
 
 	Libvirt *libvirt.Libvirt
+
+	ConsoleLibvirt func(ctx context.Context) (*libvirtutils.Conn, error)
 
 	IDGen idgen.IDGen
 
@@ -92,6 +96,7 @@ func New(opts Options) (*Server, error) {
 		baseURL:          baseURL,
 		idGen:            opts.IDGen,
 		libvirt:          opts.Libvirt,
+		consoleLibvirt:   opts.ConsoleLibvirt,
 		machineStore:     opts.MachineStore,
 		eventStore:       opts.EventStore,
 		resourceClaimer:  opts.ResourceClaimer,
