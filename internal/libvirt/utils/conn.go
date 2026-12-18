@@ -26,10 +26,14 @@ func Dial(ctx context.Context, socketPath, address, uri string) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return dial(ctx, dialer, uri)
+}
 
+func dial(ctx context.Context, dialer socket.Dialer, uri string) (*Conn, error) {
 	ad := &abortableDialer{Dialer: dialer}
 	lv := libvirt.NewWithDialer(ad)
 
+	// done is buffered so the goroutine can finish after we stopped waiting.
 	done := make(chan error, 1)
 	go func() { done <- Connect(lv, uri) }()
 
@@ -42,7 +46,6 @@ func Dial(ctx context.Context, socketPath, address, uri string) (*Conn, error) {
 		return &Conn{Libvirt: lv, dialer: ad}, nil
 	case <-ctx.Done():
 		ad.abort()
-		<-done
 		return nil, fmt.Errorf("error connecting to libvirt: %w", ctx.Err())
 	}
 }
@@ -53,6 +56,7 @@ func (c *Conn) Close(timeout time.Duration) error {
 
 	select {
 	case err := <-done:
+		c.dialer.abort()
 		return err
 	case <-time.After(timeout):
 		c.dialer.abort()
