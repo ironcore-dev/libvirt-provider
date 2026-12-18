@@ -275,7 +275,7 @@ func updateMachine(machine *api.Machine) (*api.Machine, error) {
 	if err != nil {
 		return nil, err
 	}
-	GinkgoWriter.Printf("ResourceVersion: ID=%s\n", m.ResourceVersion)
+	GinkgoWriter.Printf("ResourceVersion: %d\n", m.ResourceVersion)
 	machine.ResourceVersion = m.ResourceVersion
 	return machineStore.Update(context.Background(), machine)
 }
