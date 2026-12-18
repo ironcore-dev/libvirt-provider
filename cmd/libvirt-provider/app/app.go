@@ -317,6 +317,11 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
+	if err := host.CheckWritable(providerHost); err != nil {
+		setupLog.Error(err, "provider host directories are not writable")
+		return err
+	}
+
 	machineEvents, err := event.NewListWatchSource[*api.Machine](
 		machineStore.List,
 		machineStore.Watch,
