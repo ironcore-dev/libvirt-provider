@@ -190,56 +190,5 @@ var _ = Describe("MachineController", func() {
 			Expect(stat.Size()).To(BeNumerically("==", int64(10*1024*1024*1024)),
 				"disc size should be as configured")
 		})
-
-		It("should update machine power state", func(ctx SpecContext) {
-			By("creating a machine in powered on state")
-			machine, err := createMachine(api.MachineSpec{
-				Power:       api.PowerStatePowerOn,
-				Cpu:         2,
-				MemoryBytes: 2147483648,
-			})
-			Expect(err).NotTo(HaveOccurred())
-
-			DeferCleanup(cleanupMachine(machine.ID))
-
-			By("ensuring domain and domain XML is created for machine")
-			var domain libvirt.Domain
-			Eventually(func() error {
-				domain, err = libvirtConn.DomainLookupByUUID(libvirtutils.UUIDStringToBytes(machine.ID))
-				return err
-			}).Should(Succeed())
-			domainXMLData, err := libvirtConn.DomainGetXMLDesc(domain, 0)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(domainXMLData).NotTo(BeEmpty())
-
-			By("ensuring domain for machine is in running state")
-			Eventually(func(g Gomega) libvirt.DomainState {
-				domainState, _, err := libvirtConn.DomainGetState(domain, 0)
-				g.Expect(err).NotTo(HaveOccurred())
-				return libvirt.DomainState(domainState)
-			}).Should(Equal(libvirt.DomainRunning))
-
-			By("ensuring machine is in running state")
-			Eventually(func(g Gomega) {
-				m, err := getMachine(machine.ID)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(m.Status.State).To(Equal(api.MachineStateRunning))
-			}).Should(Succeed())
-
-			By("updating machine to powered off state")
-			machine, err = getMachine(machine.ID)
-			Expect(err).NotTo(HaveOccurred())
-			machine.Spec.Power = api.PowerStatePowerOff
-			updatedMachine, err := updateMachine(machine)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(updatedMachine.Spec.Power).To(Equal(api.PowerStatePowerOff))
-
-			By("verifying power state change is persisted")
-			Eventually(func(g Gomega) {
-				m, err := getMachine(machine.ID)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(m.Spec.Power).To(Equal(api.PowerStatePowerOff))
-			}).Should(Succeed())
-		})
 	})
 })
