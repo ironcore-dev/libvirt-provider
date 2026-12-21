@@ -5,12 +5,14 @@ package console
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/ironcore-dev/ironcore/api/core/v1alpha1"
 	"github.com/ironcore-dev/libvirt-provider/api"
+	libvirtutils "github.com/ironcore-dev/libvirt-provider/internal/libvirt/utils"
 	libvirtserver "github.com/ironcore-dev/libvirt-provider/internal/server"
 	claim "github.com/ironcore-dev/provider-utils/claimutils/claim"
 	. "github.com/onsi/ginkgo/v2"
@@ -37,9 +39,20 @@ var _ = Describe("HTTP Handler", func() {
 			BaseURL:         baseURL,
 			GuestAgent:      api.GuestAgentNone,
 			ResourceClaimer: &NOOPResourceClaimer{},
+			ConsoleLibvirt: func(context.Context) (*libvirtutils.Conn, error) {
+				return nil, errors.New("not used in handler tests")
+			},
 		})
 		Expect(err).ShouldNot(HaveOccurred())
 		router = NewHandler(server, HandlerOptions{})
+	})
+	It("should require a console libvirt connector", func() {
+		_, err := libvirtserver.New(libvirtserver.Options{
+			BaseURL:         baseURL,
+			GuestAgent:      api.GuestAgentNone,
+			ResourceClaimer: &NOOPResourceClaimer{},
+		})
+		Expect(err).To(MatchError(ContainSubstring("ConsoleLibvirt is required")))
 	})
 	Describe("NewHandler", func() {
 		Context("when handling a GET request for unknown token", func() {

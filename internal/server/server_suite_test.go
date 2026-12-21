@@ -26,7 +26,7 @@ import (
 	"github.com/ironcore-dev/libvirt-provider/internal/raw"
 	"github.com/ironcore-dev/libvirt-provider/internal/server"
 	"github.com/ironcore-dev/libvirt-provider/internal/strategy"
-	claim "github.com/ironcore-dev/provider-utils/claimutils/claim"
+	"github.com/ironcore-dev/provider-utils/claimutils/claim"
 	"github.com/ironcore-dev/provider-utils/claimutils/gpu"
 	"github.com/ironcore-dev/provider-utils/claimutils/pci"
 	"github.com/ironcore-dev/provider-utils/eventutils/recorder"
@@ -182,6 +182,7 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 	srv, err := server.New(server.Options{
 		BaseURL:         baseURL,
 		Libvirt:         libvirt,
+		ConsoleLibvirt:  libvirtutils.NewConnector(libvirtOpts.Socket, libvirtOpts.Address, libvirtOpts.URI),
 		MachineStore:    machineStore,
 		EventStore:      eventStore,
 		MachineClasses:  machineClasses,

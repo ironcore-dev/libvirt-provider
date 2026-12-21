@@ -87,6 +87,10 @@ func New(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("ResourceClaimer is required")
 	}
 
+	if opts.ConsoleLibvirt == nil {
+		return nil, fmt.Errorf("ConsoleLibvirt is required")
+	}
+
 	baseURL, err := url.ParseRequestURI(opts.BaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid base url %q: %w", opts.BaseURL, err)
