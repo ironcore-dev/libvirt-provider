@@ -24,8 +24,10 @@ import (
 )
 
 const (
-	StreamCreationTimeout = 30 * time.Second
-	StreamIdleTimeout     = 2 * time.Minute
+	StreamCreationTimeout    = 30 * time.Second
+	StreamIdleTimeout        = 2 * time.Minute
+	ConsoleConnectTimeout    = 10 * time.Second
+	ConsoleDisconnectTimeout = 5 * time.Second
 )
 
 // consoleEscapeByte is the escape byte terminating an exec console session:
@@ -72,7 +74,7 @@ func (r *consoleEscapeReader) Read(p []byte) (int, error) {
 }
 
 type executorExec struct {
-	Libvirt        *libvirt.Libvirt
+	ConsoleLibvirt func(ctx context.Context) (*libvirtutils.Conn, error)
 	ExecRequest    *iri.ExecRequest
 	Machine        *api.Machine
 	activeConsoles *sync.Map
@@ -119,7 +121,7 @@ func (s *Server) ServeExec(w http.ResponseWriter, req *http.Request, token strin
 	}
 
 	exec := executorExec{
-		Libvirt:        s.libvirt,
+		ConsoleLibvirt: s.consoleLibvirt,
 		ExecRequest:    request,
 		Machine:        apiMachine,
 		activeConsoles: &s.activeConsoles,
@@ -155,7 +157,21 @@ func (e executorExec) Exec(ctx context.Context, in io.Reader, out io.WriteCloser
 		return convertInternalErrorToGRPC(fmt.Errorf("apiMachine %w in the store", ErrMachineNotFound))
 	}
 
-	domain, err := e.Libvirt.DomainLookupByUUID(libvirtutils.UUIDStringToBytes(machineID))
+	log := logr.FromContextOrDiscard(ctx).WithName(machineID)
+
+	connectCtx, cancel := context.WithTimeout(ctx, ConsoleConnectTimeout)
+	conn, err := e.ConsoleLibvirt(connectCtx)
+	cancel()
+	if err != nil {
+		return convertInternalErrorToGRPC(fmt.Errorf("error opening libvirt connection for console: %w", err))
+	}
+	defer func() {
+		if err := conn.Close(ConsoleDisconnectTimeout); err != nil {
+			log.Error(err, "Error closing console libvirt connection")
+		}
+	}()
+
+	domain, err := conn.DomainLookupByUUID(libvirtutils.UUIDStringToBytes(machineID))
 	if err != nil {
 		if !libvirtutils.IsErrorCode(err, libvirt.ErrNoDomain) {
 			return convertInternalErrorToGRPC(fmt.Errorf("error looking up domain: %w", err))
@@ -164,7 +180,6 @@ func (e executorExec) Exec(ctx context.Context, in io.Reader, out io.WriteCloser
 		return convertInternalErrorToGRPC(fmt.Errorf("machine %s has not yet been synced: %w %w", machineID, ErrMachineUnavailable, err))
 	}
 
-	log := logr.FromContextOrDiscard(ctx).WithName(machineID)
 	log.Info("Opening bidirectional console stream through libvirtd")
 
 	// Wrap the input stream with the escape reader, truncating the input at the
@@ -173,7 +188,7 @@ func (e executorExec) Exec(ctx context.Context, in io.Reader, out io.WriteCloser
 
 	fmt.Fprint(out, "Escape character is ^] (Ctrl + ])\r\n")
 
-	if err := e.Libvirt.DomainOpenConsoleBidirectional(domain, nil, inputReader, out, 0); err != nil {
+	if err := conn.DomainOpenConsoleBidirectional(domain, nil, inputReader, out, 0); err != nil {
 		return convertInternalErrorToGRPC(fmt.Errorf("error streaming console: %w", err))
 	}
 

@@ -148,8 +148,8 @@ type NetworkInterfaceStatus struct {
 	Name      string                `json:"name"`
 	Handle    string                `json:"handle"`
 	State     NetworkInterfaceState `json:"state"`
-	Ips       []string              `json:"ips,omitempty"`
-	Prefixes  []string              `json:"prefixes,omitempty"`
+	Ips       []string              `json:"ips"`
+	Prefixes  []string              `json:"prefixes"`
 	VirtualIP string                `json:"virtualIP,omitempty"`
 }
 

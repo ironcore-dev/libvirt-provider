@@ -392,6 +392,7 @@ func Run(ctx context.Context, opts Options) error {
 	srv, err := server.New(server.Options{
 		BaseURL:         baseURL,
 		Libvirt:         libvirt,
+		ConsoleLibvirt:  libvirtutils.NewConnector(opts.Libvirt.Socket, opts.Libvirt.Address, opts.Libvirt.URI),
 		MachineStore:    machineStore,
 		EventStore:      eventStore,
 		MachineClasses:  machineClasses,
