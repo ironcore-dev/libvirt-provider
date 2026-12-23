@@ -56,6 +56,9 @@ var (
 	cephImage          = os.Getenv("CEPH_IMAGE")
 	cephUsername       = os.Getenv("CEPH_USERNAME")
 	cephUserkey        = os.Getenv("CEPH_USERKEY")
+	appOpts            app.Options
+	stopApp            context.CancelFunc
+	appDone            chan error
 )
 
 func TestServer(t *testing.T) {
@@ -102,7 +105,7 @@ var _ = BeforeSuite(func() {
 	tempDir = GinkgoT().TempDir()
 	Expect(os.Chmod(tempDir, 0730)).Should(Succeed())
 
-	opts := app.Options{
+	appOpts = app.Options{
 		Address:                     filepath.Join(tempDir, "test.sock"),
 		BaseURL:                     baseURL,
 		PathSupportedMachineClasses: machineClassesFile.Name(),
@@ -132,19 +135,10 @@ var _ = BeforeSuite(func() {
 		},
 	}
 
-	srvCtx, cancel := context.WithCancel(context.Background())
-	DeferCleanup(cancel)
+	startApp()
+	DeferCleanup(func() { stopApp() })
 
-	go func() {
-		defer GinkgoRecover()
-		Expect(app.Run(srvCtx, opts)).To(Succeed())
-	}()
-
-	Eventually(func() error {
-		return isSocketAvailable(opts.Address)
-	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
-
-	address, err := machine.GetAddressWithTimeout(3*time.Second, fmt.Sprintf("unix://%s", opts.Address))
+	address, err := machine.GetAddressWithTimeout(3*time.Second, fmt.Sprintf("unix://%s", appOpts.Address))
 	Expect(err).NotTo(HaveOccurred())
 
 	gconn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -154,11 +148,37 @@ var _ = BeforeSuite(func() {
 	machineClient = iriv1alpha1.NewMachineRuntimeClient(gconn)
 
 	By("setting up libvirt connection for test verification")
-	libvirt, err := libvirtutils.GetLibvirt(opts.Libvirt.Socket, opts.Libvirt.Address, opts.Libvirt.URI)
+	libvirt, err := libvirtutils.GetLibvirt(appOpts.Libvirt.Socket, appOpts.Libvirt.Address, appOpts.Libvirt.URI)
 	Expect(err).NotTo(HaveOccurred())
 	libvirtConn = libvirt
 	DeferCleanup(libvirt.ConnectClose)
 })
+
+func startApp() {
+	var srvCtx context.Context
+	srvCtx, stopApp = context.WithCancel(context.Background())
+	appDone = make(chan error, 1)
+	done := appDone
+
+	go func() {
+		defer GinkgoRecover()
+		done <- app.Run(srvCtx, appOpts)
+	}()
+
+	Eventually(func() error {
+		return isSocketAvailable(appOpts.Address)
+	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+}
+
+// restartApp stops the provider, waits until it has exited and starts it again with the same options and store.
+func restartApp() {
+	stopApp()
+	var runErr error
+	Eventually(appDone).WithTimeout(60 * time.Second).Should(Receive(&runErr))
+	GinkgoWriter.Printf("Provider stopped for restart: err=%v\n", runErr)
+	Expect(os.Remove(appOpts.Address)).To(Or(Succeed(), MatchError(os.ErrNotExist)))
+	startApp()
+}
 
 func isSocketAvailable(socketPath string) error {
 	fileInfo, err := os.Stat(socketPath)
