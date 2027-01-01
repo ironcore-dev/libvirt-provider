@@ -4,6 +4,8 @@
 package server_test
 
 import (
+	"time"
+
 	iri "github.com/ironcore-dev/ironcore/iri/apis/machine/v1alpha1"
 	irimeta "github.com/ironcore-dev/ironcore/iri/apis/meta/v1alpha1"
 	"github.com/ironcore-dev/libvirt-provider/api"
@@ -69,5 +71,31 @@ var _ = Describe("PowerStateUpdate", func() {
 			HaveField("Spec.Cpu", int64(4)),
 			HaveField("Spec.Power", api.PowerStatePowerOff),
 		))
+
+		By("preserving the shutdown deadline for a repeated Off request")
+		machine, err := machineStore.Get(ctx, createResp.Machine.Metadata.Id)
+		Expect(err).NotTo(HaveOccurred())
+		shutdownAt := time.Now().UTC().Truncate(time.Second)
+		machine.Spec.ShutdownAt = shutdownAt
+		_, err = machineStore.Update(ctx, machine)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = machineClient.UpdateMachinePower(ctx, &iri.UpdateMachinePowerRequest{
+			MachineId: machine.ID,
+			Power:     iri.Power_POWER_OFF,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		machine, err = machineStore.Get(ctx, machine.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(machine.Spec.ShutdownAt.Equal(shutdownAt)).To(BeTrue())
+
+		By("resetting the shutdown deadline when powering on")
+		_, err = machineClient.UpdateMachinePower(ctx, &iri.UpdateMachinePowerRequest{
+			MachineId: machine.ID,
+			Power:     iri.Power_POWER_ON,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		machine, err = machineStore.Get(ctx, machine.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(machine.Spec.ShutdownAt.IsZero()).To(BeTrue())
 	})
 })
